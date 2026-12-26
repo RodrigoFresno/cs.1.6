@@ -112,7 +112,7 @@ function pickLabel(label, secondary) {
       setProgress(5, 'Guardando o ZIP neste aparelho…');
       await idbPut(f);
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-      await start(f, 'bots');
+      showMaps(f);
     } catch (e) { fail(e); }
   });
   l.appendChild(input);
@@ -145,7 +145,19 @@ const FILES_MAP = {
   'dlls/yapb_emscripten_wasm32.so': 'engine/cs16-client/yapb_emscripten_wasm32.wasm',
 };
 
-async function start(zipBlob, mode) {
+const MAPS = [
+  ['de_dust2','Dust 2'],['de_dust','Dust'],['de_inferno','Inferno'],['de_nuke','Nuke'],
+  ['de_train','Train'],['de_aztec','Aztec'],['de_cbble','Cobble'],['de_chateau','Chateau'],
+  ['de_piranesi','Piranesi'],['de_prodigy','Prodigy'],['de_storm','Storm'],['de_survivor','Survivor'],
+  ['de_torn','Torn'],['de_vertigo','Vertigo'],['de_airstrip','Airstrip'],
+  ['cs_office','Office'],['cs_italy','Italy'],['cs_assault','Assault'],['cs_militia','Militia'],
+  ['cs_estate','Estate'],['cs_havana','Havana'],['cs_backalley','Backalley'],['cs_siege','Siege'],
+  ['cs_747','747'],['as_oilrig','Oilrig'],
+];
+async function start(zipBlob, opts) {
+  opts = opts || {};
+  const map = opts.map || params.get('map') || 'de_dust2';
+  const team = opts.team || (params.get('team') ? Number(params.get('team')) : 1);
   window.__state = 'loading';
   actions.innerHTML = '';
   msg.textContent = 'Abrindo o Counter-Strike…';
@@ -164,7 +176,11 @@ async function start(zipBlob, mode) {
     canvas,
     arguments: ['-windowed', '+hud_scale', '2.5', '-game', 'cstrike', '+_vgui_menus', '0',
       '+touch_config_file', 'touch_profiles/rodrigo.cfg',
-      ...(mode === 'bots' || params.get('bots') ? ['+maxplayers', '10', '+map', 'de_dust2'] : params.get('map') ? ['+map', params.get('map')] : [])],
+      '+maxplayers', '10', '+map', map,
+      // Tudo liberado: grana máxima, compra o round todo, sem travas.
+      '+mp_startmoney', '16000', '+mp_buytime', '60', '+mp_freezetime', '0',
+      '+mp_autoteambalance', '0', '+mp_limitteams', '0', '+mp_timelimit', '0',
+      '+mp_maxrounds', '0', '+mp_friendlyfire', '0', '+mp_roundtime', '9'],
     libraries: LIB,
     filesMap: { ...FILES_MAP },
     dynamicLibraries: [
@@ -215,25 +231,31 @@ async function start(zipBlob, mode) {
   xash.main();
   setTimeout(() => {
     xash.Cmd_ExecuteString('touch_enable 1');
-    if (mode === 'bots' || params.get('bots')) startBotsMatch(xash);
+    startBotsMatch(xash, team);
     if (params.get('autotest')) autotest(xash);
   }, 1500);
 }
 
 // O diálogo "Create Server" do menu não abre neste build WASM (provado
 // localmente com mouse e toque): a casca cria a partida direto.
-function startBotsMatch(xash) {
+function startBotsMatch(xash, team) {
   window.__state = 'bots-loading';
   const cmd = (c) => { try { xash.Cmd_ExecuteString(c); } catch (e) { /* engine ainda subindo */ } };
-  cmd('mp_autoteambalance 0');
-  cmd('mp_limitteams 0');
-  cmd('yb_quota 9');
-  cmd('bot_quota 9');
-  // mapa entra pelo argumento +map de_dust2 no boot
-  // Bots entram aos poucos depois que o mapa carrega; repetir é inofensivo
-  // se o mapa demorar (comando sem servidor é ignorado).
+  const unlock = () => {
+    cmd('mp_startmoney 16000'); cmd('mp_buytime 60'); cmd('mp_freezetime 0');
+    cmd('mp_autoteambalance 0'); cmd('mp_limitteams 0'); cmd('mp_timelimit 0');
+    cmd('mp_maxrounds 0'); cmd('mp_friendlyfire 0'); cmd('mp_roundtime 9');
+    cmd('yb_quota 9'); cmd('bot_quota 9');
+  };
+  unlock();
+  // Entra no time escolhido sozinho (1 = bandido/terrorista, 2 = polícia/CT),
+  // personagem aleatório (joinclass 5). Repetir nos primeiros segundos cobre
+  // o tempo de carregar o mapa; depois para pra não trocar de time no meio.
+  const join = () => { cmd('jointeam ' + team); cmd('joinclass 5'); };
+  [6000, 10000, 14000, 18000, 24000].forEach((t) => setTimeout(join, t));
+  // Bots completam o 5x5, entrando aos poucos.
   for (let i = 0; i < 9; i++) {
-    setTimeout(() => { cmd('yb add'); cmd('bot_add'); }, 20000 + i * 4000);
+    setTimeout(() => { unlock(); cmd('yb add'); cmd('bot_add'); }, 12000 + i * 4000);
   }
   setTimeout(() => { window.__state = 'bots-running'; }, 60000);
 }
@@ -272,17 +294,8 @@ async function boot() {
   }
   let stored = null;
   try { stored = await idbGet(); } catch (e) { /* sem IDB: segue pra seleção */ }
+  if (stored) { showHome(stored); return; }
   actions.innerHTML = '';
-  if (stored) {
-    msg.textContent = 'Seu jogo já está guardado neste aparelho. Deita o celular e toca pra jogar.';
-    actions.appendChild(button('Jogar com bots — de_dust2', () => start(stored, 'bots').catch(fail)));
-    actions.appendChild(document.createElement('br'));
-    actions.appendChild(button('Abrir o menu do jogo', () => start(stored, 'menu').catch(fail), true));
-    actions.appendChild(document.createElement('br'));
-    actions.appendChild(pickLabel('Trocar o ZIP do jogo', true));
-    window.__state = 'ready-stored';
-    return;
-  }
   if (isIOS() && !isStandalone()) {
     msg.textContent = 'Primeiro adiciona esta página à tela de início (Compartilhar → Adicionar à Tela de Início) e abre pelo ícone. ' +
       'É assim que o ZIP do jogo fica guardado no iPhone sem o Safari apagar depois.';
@@ -293,6 +306,47 @@ async function boot() {
     actions.appendChild(pickLabel('Selecionar o ZIP do jogo'));
   }
   window.__state = 'ready-pick';
+}
+
+// Fluxo simplificado a pedido do Rodrigo: JOGAR → mapa → bandido ou polícia.
+function showHome(zipBlob) {
+  actions.innerHTML = '';
+  msg.textContent = 'Deita o celular e toca em Jogar.';
+  const play = button('JOGAR', () => showMaps(zipBlob));
+  play.className = 'big';
+  actions.appendChild(play);
+  actions.appendChild(pickLabel('Trocar o ZIP do jogo', true));
+  window.__state = 'ready-stored';
+}
+function showMaps(zipBlob) {
+  actions.innerHTML = '';
+  msg.textContent = 'Escolhe a tela:';
+  const grid = document.createElement('div');
+  grid.className = 'maps';
+  for (const [id, label] of MAPS) {
+    grid.appendChild(button(label, () => showTeams(zipBlob, id, label)));
+  }
+  actions.appendChild(grid);
+  const back = button('Voltar', () => showHome(zipBlob));
+  back.className = 'back';
+  actions.appendChild(back);
+  window.__state = 'ready-maps';
+}
+function showTeams(zipBlob, map, label) {
+  actions.innerHTML = '';
+  msg.textContent = label + ' — você vai de quê?';
+  const row = document.createElement('div');
+  row.className = 'teams';
+  const t = button('BANDIDO', () => start(zipBlob, { map, team: 1 }).catch(fail));
+  t.className = 'team';
+  const ct = button('POLÍCIA', () => start(zipBlob, { map, team: 2 }).catch(fail));
+  ct.className = 'team ct';
+  row.appendChild(t); row.appendChild(ct);
+  actions.appendChild(row);
+  const back = button('Voltar', () => showMaps(zipBlob));
+  back.className = 'back';
+  actions.appendChild(back);
+  window.__state = 'ready-team';
 }
 
 boot().catch(fail);
