@@ -1,5 +1,5 @@
-import { Xash3D } from 'xash3d-fwgs';
-import { unzipSync } from 'fflate';
+import { Xash3D, Net, ErrNoLocation } from 'xash3d-fwgs';
+import { unzipSync, Unzip, UnzipInflate } from 'fflate';
 // Binários da engine vão em base64 (.b64) no repo: o conector do GitHub só
 // grava texto. Este interceptador busca o .b64, decodifica e entrega os
 // bytes originais pra engine (WASM/PK3), byte a byte iguais aos do pacote.
@@ -112,7 +112,7 @@ function pickLabel(label, secondary) {
       setProgress(5, 'Guardando o ZIP neste aparelho…');
       await idbPut(f);
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-      showMaps(f);
+      showHome(f);
     } catch (e) { fail(e); }
   });
   l.appendChild(input);
@@ -154,29 +154,99 @@ const MAPS = [
   ['cs_estate','Estate'],['cs_havana','Havana'],['cs_backalley','Backalley'],['cs_siege','Siege'],
   ['cs_747','747'],['as_oilrig','Oilrig'],
 ];
+// Multiplayer P2P (Rodrigo + Maria): os pacotes da engine vão por um
+// RTCDataChannel (PeerJS) entre os dois iPhones, sem servidor de jogo.
+// O netcode web já é plugável: a casca fornece um sender e alimenta a fila
+// de entrada do Net com IP/porta falsos consistentes de cada lado.
+const HOST_IP = [127, 0, 0, 1], GUEST_IP = [127, 0, 0, 1], SERVER_PORT = 27015;
+function wireNet(xash, conn, role) {
+  const stats = window.__netStats = { sent: 0, recv: 0, role };
+  const net = new Net({
+    sendto(packet) {
+      if (!conn.open) return;
+      try { conn.send(new Uint8Array(packet.data)); stats.sent++; } catch (e) { /* canal fechando */ }
+    },
+  }, { maxPackets: 512, hostname: 'cs16', hostID: role === 'host' ? 1 : 2 });
+  xash.net = net;
+  // A engine gerada chama Module.net.sendto_batch, mas o Net expõe
+  // sendtoBatch — sem o alias, as respostas do servidor somem em silêncio.
+  if (!net.sendto_batch && net.sendtoBatch) net.sendto_batch = net.sendtoBatch.bind(net);
+  // Diagnóstico: a engine criou socket, fez bind e lê a fila de entrada?
+  stats.sock = 0; stats.bind = 0; stats.recvCalls = 0; stats.bindPorts = [];
+  const fdPort = {};
+  const _socket = net.socket.bind(net), _bind = net.bind.bind(net), _recv = net.recvfrom.bind(net);
+  net.socket = (...a) => { stats.sock++; return _socket(...a); };
+  let serverFd = null, clientFd = null;
+  net.bind = (fd, ptr, len) => { stats.bind++;
+    try { const h = net.em.HEAPU8; const p = (h[ptr + 2] << 8) | h[ptr + 3];
+      stats.bindPorts.push(p); fdPort[fd] = p;
+      if (p === SERVER_PORT && serverFd === null) serverFd = fd;
+      if (p !== SERVER_PORT && clientFd === null) clientFd = fd;
+    } catch (e) {}
+    return _bind(fd, ptr, len); };
+  // A fila de entrada do Net é global: sem filtro, o socket do cliente do
+  // anfitrião come os pacotes do convidado antes do socket do servidor.
+  // Anfitrião só entrega no socket da porta do servidor; convidado, fora dela.
+  net.recvfrom = (fd, ...rest) => { stats.recvCalls++;
+    const allowed = role === 'host' ? fd === serverFd : fd === clientFd;
+    if (!allowed) {
+      try { net.em.setValue(ErrNoLocation(net.em), 73, 'i32'); } catch (e) {}
+      return -1;
+    }
+    return _recv(fd, ...rest); };
+  const fromIp = role === 'host' ? GUEST_IP : HOST_IP;
+  const fromPort = role === 'host' ? 27005 : SERVER_PORT;
+  conn.on('data', async (data) => {
+    let buf = data;
+    if (buf && buf.arrayBuffer) buf = await buf.arrayBuffer(); // Blob
+    const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    stats.recv++;
+    net.incoming.enqueue({ ip: fromIp, port: fromPort, data: u8 });
+  });
+  conn.on('close', () => netDropped(role));
+  conn.on('error', () => netDropped(role));
+  return net;
+}
+function netDropped(role) {
+  if (window.__state === 'net-dropped') return;
+  window.__state = 'net-dropped';
+  gate.classList.remove('hidden');
+  msg.textContent = role === 'host'
+    ? 'A Maria saiu da partida (ou a conexão caiu).'
+    : 'A conexão com a sala caiu. Se quem criou a sala minimizou o jogo ou fechou, a partida acaba.';
+  setProgress(null, '');
+  actions.innerHTML = '';
+  const b = button('Voltar pro início', () => location.reload());
+  b.className = 'big';
+  actions.appendChild(b);
+}
+
 async function start(zipBlob, opts) {
   opts = opts || {};
   const map = opts.map || params.get('map') || 'de_dust2';
   const team = opts.team || (params.get('team') ? Number(params.get('team')) : 1);
+  const mode = opts.mode || 'solo'; // solo | host | guest
+  const botCount = mode === 'solo' ? 9 : 8;
   window.__state = 'loading';
   actions.innerHTML = '';
   msg.textContent = 'Abrindo o Counter-Strike…';
-  setProgress(10, 'Lendo o ZIP do jogo…');
-  const buf = new Uint8Array(await zipBlob.arrayBuffer());
-  const files = unzipSync(buf);
-  const names = Object.keys(files).filter((n) => !n.endsWith('/'));
-  if (!names.some((n) => n.startsWith('cstrike/')) || !names.some((n) => n.startsWith('valve/'))) {
-    throw new Error('Esse ZIP não tem as pastas valve/ e cstrike/ na raiz.');
-  }
-  setProgress(30, 'Ligando a engine…');
+  setProgress(10, 'Ligando a engine…');
   const canvas = $('#canvas');
-  canvas.width = innerWidth;
-  canvas.height = innerHeight;
+  // Resolução interna limitada: o iPhone travava na tela de loading com o
+  // canvas em tamanho cheio + ZIP inteiro descompactado na memória de uma
+  // vez. 960 de largura máxima, CSS estica pra tela toda.
+  const scale = Math.min(1, 960 / innerWidth);
+  canvas.width = Math.round(innerWidth * scale);
+  canvas.height = Math.round(innerHeight * scale);
   const xash = new Xash3D({
     canvas,
+    renderer: params.get('renderer') || undefined,
     arguments: ['-windowed', '+hud_scale', '2.5', '-game', 'cstrike', '+_vgui_menus', '0',
       '+touch_config_file', 'touch_profiles/rodrigo.cfg',
-      '+maxplayers', '10', '+map', map,
+      '+maxplayers', '10', '+sv_lan', '1', '+deathmatch', '1',
+      ...(mode === 'guest'
+        ? ['+connect', HOST_IP.join('.') + ':' + SERVER_PORT]
+        : ['+map', map]),
       // Tudo liberado: grana máxima, compra o round todo, sem travas.
       '+mp_startmoney', '16000', '+mp_buytime', '60', '+mp_freezetime', '0',
       '+mp_autoteambalance', '0', '+mp_limitteams', '0', '+mp_timelimit', '0',
@@ -196,22 +266,67 @@ async function start(zipBlob, opts) {
   });
   window.__xash = xash;
   window.__cmd = (c) => xash.Cmd_ExecuteString(c);
+  if (opts.conn) wireNet(xash, opts.conn, mode);
   await xash.init();
   const FS = xash.em.FS;
   const BASE = '/rodir/';
   FS.mkdirTree(BASE);
-  let done = 0;
-  for (const name of names) {
-    const path = BASE + name;
-    const dir = path.slice(0, path.lastIndexOf('/'));
-    FS.mkdirTree(dir);
-    FS.writeFile(path, files[name]);
-    done++;
-    if (done % 400 === 0) {
-      setProgress(30 + 55 * done / names.length, `Carregando arquivos… ${Math.round(100 * done / names.length)}%`);
-      await new Promise((r) => setTimeout(r, 0));
-    }
+  // Descompacta em fluxo, arquivo a arquivo direto pro FS da engine, sem
+  // segurar o ZIP inteiro + todos os arquivos soltos na memória ao mesmo
+  // tempo (era o pico que matava o Safari na tela de loading).
+  setProgress(20, 'Carregando arquivos do jogo…');
+  let fileCount = 0, sawValve = false, sawCstrike = false;
+  await new Promise((resolve, reject) => {
+    const uz = new Unzip();
+    uz.register(UnzipInflate);
+    const pending = [];
+    uz.onfile = (file) => {
+      if (file.name.endsWith('/')) return;
+      if (file.name.startsWith('valve/')) sawValve = true;
+      if (file.name.startsWith('cstrike/')) sawCstrike = true;
+      const chunks = [];
+      file.ondata = (err, data, final) => {
+        if (err) { reject(err); return; }
+        if (data && data.length) chunks.push(data);
+        if (final) {
+          let total = 0;
+          for (const c of chunks) total += c.length;
+          const bytes = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) { bytes.set(c, off); off += c.length; }
+          chunks.length = 0;
+          const path = BASE + file.name;
+          FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+          FS.writeFile(path, bytes);
+          fileCount++;
+          if (fileCount % 500 === 0) {
+            setProgress(20 + Math.min(60, fileCount / 80),
+              'Carregando arquivos… ' + fileCount + ' arquivos');
+          }
+        }
+      };
+      pending.push(file);
+      file.start();
+    };
+    (async () => {
+      try {
+        const reader = zipBlob.stream().getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          uz.push(value, false);
+          // Respira entre pedaços pra não travar a tela no iPhone.
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        uz.push(new Uint8Array(0), true);
+        resolve();
+      } catch (e) { reject(e); }
+    })();
+  });
+  if (!sawValve || !sawCstrike) {
+    throw new Error('Esse ZIP não tem as pastas valve/ e cstrike/ na raiz.');
   }
+  window.__fileCount = fileCount;
   setProgress(88, 'Controles de toque…');
   const [valveExtras, touchExtras, touchCfg] = await Promise.all([
     fetch('engine/xash3d-fwgs/valve/extras.pk3').then((r) => r.arrayBuffer()),
@@ -231,33 +346,50 @@ async function start(zipBlob, opts) {
   xash.main();
   setTimeout(() => {
     xash.Cmd_ExecuteString('touch_enable 1');
-    startBotsMatch(xash, team);
+    if (mode === 'guest') startGuest(xash, team);
+    else startBotsMatch(xash, team, botCount);
     if (params.get('autotest')) autotest(xash);
   }, 1500);
 }
 
 // O diálogo "Create Server" do menu não abre neste build WASM (provado
 // localmente com mouse e toque): a casca cria a partida direto.
-function startBotsMatch(xash, team) {
+function startBotsMatch(xash, team, botCount) {
+  botCount = botCount == null ? 9 : botCount;
   window.__state = 'bots-loading';
   const cmd = (c) => { try { xash.Cmd_ExecuteString(c); } catch (e) { /* engine ainda subindo */ } };
   const unlock = () => {
     cmd('mp_startmoney 16000'); cmd('mp_buytime 60'); cmd('mp_freezetime 0');
     cmd('mp_autoteambalance 0'); cmd('mp_limitteams 0'); cmd('mp_timelimit 0');
     cmd('mp_maxrounds 0'); cmd('mp_friendlyfire 0'); cmd('mp_roundtime 9');
-    cmd('yb_quota 9'); cmd('bot_quota 9');
+    cmd('yb_quota ' + botCount); cmd('bot_quota ' + botCount);
   };
   unlock();
   // Entra no time escolhido sozinho (1 = bandido/terrorista, 2 = polícia/CT),
   // personagem aleatório (joinclass 5). Repetir nos primeiros segundos cobre
   // o tempo de carregar o mapa; depois para pra não trocar de time no meio.
   const join = () => { cmd('jointeam ' + team); cmd('joinclass 5'); };
-  [6000, 10000, 14000, 18000, 24000].forEach((t) => setTimeout(join, t));
-  // Bots completam o 5x5, entrando aos poucos.
-  for (let i = 0; i < 9; i++) {
-    setTimeout(() => { unlock(); cmd('yb add'); cmd('bot_add'); }, 12000 + i * 4000);
+  [10000, 16000, 24000, 34000, 46000].forEach((t) => setTimeout(join, t));
+  // Bots completam o 5x5, entrando aos poucos (9 sozinho, 8 com a Maria).
+  for (let i = 0; i < botCount; i++) {
+    setTimeout(() => { unlock(); cmd('yb add'); cmd('bot_add'); }, 25000 + i * 5000);
   }
-  setTimeout(() => { window.__state = 'bots-running'; }, 60000);
+  setTimeout(() => { window.__state = 'bots-running'; }, 90000);
+}
+
+// Convidado: conecta no IP falso do anfitrião; se a sala ainda estiver
+// carregando o mapa, tenta de novo. Para quando o log confirma a conexão.
+function startGuest(xash, team) {
+  window.__state = 'guest-connecting';
+  const cmd = (c) => { try { xash.Cmd_ExecuteString(c); } catch (e) { /* engine ainda subindo */ } };
+  const target = HOST_IP.join('.') + ':' + SERVER_PORT;
+  const accepted = () => window.__logs.some((l) => /connection accepted|connected to/i.test(l));
+  [8000, 20000, 35000, 55000].forEach((t) => setTimeout(() => {
+    if (!accepted()) cmd('connect ' + target);
+  }, t));
+  const join = () => { cmd('jointeam ' + team); cmd('joinclass 5'); };
+  [10000, 16000, 24000, 34000, 46000, 60000].forEach((t) => setTimeout(join, t));
+  setTimeout(() => { window.__state = accepted() ? 'guest-running' : 'guest-waiting'; }, 70000);
 }
 
 async function autotest(xash) {
@@ -308,45 +440,289 @@ async function boot() {
   window.__state = 'ready-pick';
 }
 
+
+// Fundo real do menu original, montado dos tiles TGA do ZIP do jogador em
+// tempo de execução — nenhum asset da Valve é publicado no repo.
+let __bgLoaded = false;
+function decodeTGA(bytes) {
+  const type = bytes[2], w = bytes[12] | (bytes[13] << 8), h = bytes[14] | (bytes[15] << 8);
+  const bpp = bytes[16], desc = bytes[17];
+  if (type !== 2 || (bpp !== 24 && bpp !== 32)) return null;
+  const px = bpp / 8, topDown = (desc & 0x20) !== 0;
+  const out = new Uint8ClampedArray(w * h * 4);
+  let p = 18 + bytes[0];
+  for (let y = 0; y < h; y++) {
+    const row = topDown ? y : h - 1 - y;
+    for (let x = 0; x < w; x++) {
+      const i = (row * w + x) * 4;
+      out[i] = bytes[p + 2]; out[i + 1] = bytes[p + 1]; out[i + 2] = bytes[p];
+      out[i + 3] = px === 4 ? bytes[p + 3] : 255;
+      p += px;
+    }
+  }
+  return { w, h, data: out };
+}
+async function loadMenuBackground(zipBlob) {
+  if (__bgLoaded || !zipBlob) return;
+  __bgLoaded = true;
+  try {
+    const tiles = {};
+    await new Promise((resolve, reject) => {
+      const uz = new Unzip();
+      uz.register(UnzipInflate);
+      uz.onfile = (file) => {
+        const m = file.name.match(/resource\/background\/bg_new-(\d+)\.tga$/);
+        if (!m) return;
+        const chunks = [];
+        file.ondata = (err, data, final) => {
+          if (err) return;
+          if (data && data.length) chunks.push(data);
+          if (final) {
+            let total = 0;
+            for (const c of chunks) total += c.length;
+            const bytes = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { bytes.set(c, off); off += c.length; }
+            tiles[Number(m[1])] = bytes;
+          }
+        };
+        file.start();
+      };
+      (async () => {
+        try {
+          const reader = zipBlob.stream().getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            uz.push(value, false);
+          }
+          uz.push(new Uint8Array(0), true);
+          resolve();
+        } catch (e) { reject(e); }
+      })();
+    });
+    const keys = Object.keys(tiles).map(Number);
+    if (!keys.length) return;
+    const cols = 5, rows = Math.ceil((Math.max(...keys) + 1) / cols);
+    const cv = document.createElement('canvas');
+    cv.width = cols * 256; cv.height = rows * 256;
+    const cx = cv.getContext('2d');
+    for (const k of keys) {
+      const t = decodeTGA(tiles[k]);
+      if (!t) continue;
+      cx.putImageData(new ImageData(t.data, t.w, t.h), (k % cols) * 256, Math.floor(k / cols) * 256);
+    }
+    gate.style.backgroundImage = 'url(' + cv.toDataURL('image/jpeg', 0.85) + ')';
+    window.__bgTiles = keys.length;
+  } catch (e) { /* sem fundo: fica a cor do menu */ }
+}
+
 // Fluxo simplificado a pedido do Rodrigo: JOGAR → mapa → bandido ou polícia.
+// JOGAR COM A MARIA é o caminho irmão: criar sala com código ou entrar com código.
 function showHome(zipBlob) {
+  loadMenuBackground(zipBlob);
   actions.innerHTML = '';
-  msg.textContent = 'Deita o celular e toca em Jogar.';
-  const play = button('JOGAR', () => showMaps(zipBlob));
+  msg.textContent = 'Deita o celular e escolhe:';
+  const play = button('Jogar com bots', () => showMaps(zipBlob,
+    (map, label) => showTeams(zipBlob, map, label, 'solo'), () => showHome(zipBlob)));
   play.className = 'big';
   actions.appendChild(play);
+  const maria = button('Jogar com a Maria', () => showMaria(zipBlob));
+  maria.className = 'big2';
+  actions.appendChild(maria);
   actions.appendChild(pickLabel('Trocar o ZIP do jogo', true));
   window.__state = 'ready-stored';
 }
-function showMaps(zipBlob) {
+function showMaps(zipBlob, onPick, onBack) {
   actions.innerHTML = '';
   msg.textContent = 'Escolhe a tela:';
+  const panel = document.createElement('div');
+  panel.className = 'panel';
+  const title = document.createElement('h2');
+  title.textContent = 'Criar partida — escolhe o mapa';
+  panel.appendChild(title);
   const grid = document.createElement('div');
   grid.className = 'maps';
   for (const [id, label] of MAPS) {
-    grid.appendChild(button(label, () => showTeams(zipBlob, id, label)));
+    grid.appendChild(button(label, () => onPick(id, label)));
   }
-  actions.appendChild(grid);
-  const back = button('Voltar', () => showHome(zipBlob));
+  panel.appendChild(grid);
+  actions.appendChild(panel);
+  const back = button('Voltar', onBack);
   back.className = 'back';
   actions.appendChild(back);
   window.__state = 'ready-maps';
 }
-function showTeams(zipBlob, map, label) {
+function showTeams(zipBlob, map, label, mode) {
   actions.innerHTML = '';
   msg.textContent = label + ' — você vai de quê?';
   const row = document.createElement('div');
   row.className = 'teams';
-  const t = button('BANDIDO', () => start(zipBlob, { map, team: 1 }).catch(fail));
+  const pick = (team) => {
+    if (mode === 'host') createRoom(zipBlob, map, label, team);
+    else start(zipBlob, { map, team }).catch(fail);
+  };
+  const t = button('BANDIDO', () => pick(1));
   t.className = 'team';
-  const ct = button('POLÍCIA', () => start(zipBlob, { map, team: 2 }).catch(fail));
+  const ct = button('POLÍCIA', () => pick(2));
   ct.className = 'team ct';
   row.appendChild(t); row.appendChild(ct);
   actions.appendChild(row);
-  const back = button('Voltar', () => showMaps(zipBlob));
+  const back = button('Voltar', () => showMaps(zipBlob,
+    (m, l) => showTeams(zipBlob, m, l, mode),
+    mode === 'host' ? () => showMaria(zipBlob) : () => showHome(zipBlob)));
   back.className = 'back';
   actions.appendChild(back);
   window.__state = 'ready-team';
 }
 
+// --- Sala com a Maria (PeerJS cloud só pra sinalização; o jogo é direto) ---
+const ROOM_PREFIX = 'cs16rm-';
+function roomCode() {
+  const abc = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let c = '';
+  for (let i = 0; i < 5; i++) c += abc[Math.floor(Math.random() * abc.length)];
+  return c;
+}
+function peerUnavailable(zipBlob) {
+  actions.innerHTML = '';
+  msg.textContent = 'Não consegui falar com o serviço que junta os dois celulares. ' +
+    'Confere a internet e tenta de novo — o modo sozinho com bots continua funcionando.';
+  const back = button('Voltar', () => showMaria(zipBlob));
+  back.className = 'back';
+  actions.appendChild(back);
+  window.__state = 'peer-unavailable';
+}
+function showMaria(zipBlob) {
+  actions.innerHTML = '';
+  msg.textContent = 'Um cria a sala e passa o código, o outro entra com o código. ' +
+    'Os bots completam o 5x5. Os dois precisam do ZIP guardado no aparelho.';
+  const create = button('Criar sala', () => showMaps(zipBlob,
+    (map, label) => showTeams(zipBlob, map, label, 'host'), () => showMaria(zipBlob)));
+  create.className = 'big2';
+  actions.appendChild(create);
+  const join = button('Entrar com código', () => showJoin(zipBlob));
+  join.className = 'big2';
+  actions.appendChild(join);
+  const back = button('Voltar', () => showHome(zipBlob));
+  back.className = 'back';
+  actions.appendChild(back);
+  window.__state = 'ready-maria';
+}
+function createRoom(zipBlob, map, label, team, attempt) {
+  attempt = attempt || 0;
+  if (typeof Peer === 'undefined') { peerUnavailable(zipBlob); return; }
+  const code = roomCode();
+  actions.innerHTML = '';
+  msg.textContent = 'Passa esse código pra Maria e espera ela entrar. ' +
+    'Vocês vão jogar ' + label + ' com bots completando o time.';
+  const codeEl = document.createElement('div');
+  codeEl.className = 'roomcode';
+  codeEl.textContent = code;
+  actions.appendChild(codeEl);
+  setProgress(null, 'Criando a sala…');
+  const cancel = button('Cancelar', () => { try { peer.destroy(); } catch (e) {} showMaria(zipBlob); });
+  cancel.className = 'back';
+  actions.appendChild(cancel);
+  window.__state = 'room-waiting';
+  window.__roomCode = code;
+  const peer = new Peer(ROOM_PREFIX + code.toLowerCase(), { debug: 0 });
+  window.__peer = peer;
+  peer.on('open', () => setProgress(null, 'Sala aberta — esperando a Maria entrar com o código ' + code + '…'));
+  peer.on('connection', (conn) => {
+    setProgress(null, 'A Maria entrou! Abrindo a partida…');
+    conn.on('open', () => {
+      window.__state = 'room-host-start';
+      start(zipBlob, { map, team, mode: 'host', conn }).catch(fail);
+    });
+    conn.on('error', () => peerUnavailable(zipBlob));
+  });
+  peer.on('error', (e) => {
+    if (e && e.type === 'unavailable-id' && attempt < 5) {
+      try { peer.destroy(); } catch (err) {}
+      createRoom(zipBlob, map, label, team, attempt + 1);
+    } else if (window.__state === 'room-waiting') {
+      peerUnavailable(zipBlob);
+    }
+  });
+}
+function showJoin(zipBlob) {
+  actions.innerHTML = '';
+  msg.textContent = 'Digita o código da sala e escolhe seu time:';
+  const input = document.createElement('input');
+  input.className = 'codeinput';
+  input.placeholder = 'CÓDIGO';
+  input.maxLength = 8;
+  input.autocomplete = 'off';
+  input.autocapitalize = 'characters';
+  input.addEventListener('input', () => { input.value = input.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+  actions.appendChild(input);
+  const row = document.createElement('div');
+  row.className = 'teams';
+  const t = button('BANDIDO', () => joinRoom(zipBlob, input.value.trim(), 1));
+  t.className = 'team';
+  const ct = button('POLÍCIA', () => joinRoom(zipBlob, input.value.trim(), 2));
+  ct.className = 'team ct';
+  row.appendChild(t); row.appendChild(ct);
+  actions.appendChild(row);
+  const back = button('Voltar', () => showMaria(zipBlob));
+  back.className = 'back';
+  actions.appendChild(back);
+  window.__state = 'ready-join';
+}
+function joinRoom(zipBlob, code, team) {
+  if (!code || code.length < 4) {
+    msg.textContent = 'Digita o código da sala primeiro — são 5 letras/números que aparecem no celular de quem criou.';
+    return;
+  }
+  if (typeof Peer === 'undefined') { peerUnavailable(zipBlob); return; }
+  actions.innerHTML = '';
+  msg.textContent = 'Entrando na sala ' + code + '…';
+  setProgress(null, 'Procurando a sala…');
+  window.__state = 'room-joining';
+  const peer = new Peer({ debug: 0 });
+  window.__peer = peer;
+  let settled = false;
+  const giveUp = (text) => {
+    if (settled) return;
+    settled = true;
+    try { peer.destroy(); } catch (e) {}
+    actions.innerHTML = '';
+    msg.textContent = text;
+    setProgress(null, '');
+    const retry = button('Tentar de novo', () => showJoin(zipBlob));
+    retry.className = 'big2';
+    actions.appendChild(retry);
+    const back = button('Voltar', () => showMaria(zipBlob));
+    back.className = 'back';
+    actions.appendChild(back);
+    window.__state = 'room-join-failed';
+  };
+  const timer = setTimeout(() => giveUp(
+    'Não achei essa sala. Confere o código, vê se quem criou ainda tá na tela esperando ' +
+    'e se os dois estão com internet. No mesmo Wi-Fi costuma funcionar melhor.'), 30000);
+  peer.on('open', () => {
+    const conn = peer.connect(ROOM_PREFIX + code.toLowerCase(),
+      { reliable: false, serialization: 'binary' });
+    conn.on('open', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      msg.textContent = 'Entrou! Abrindo a partida…';
+      window.__state = 'room-guest-start';
+      start(zipBlob, { team, mode: 'guest', conn }).catch(fail);
+    });
+    conn.on('error', () => { clearTimeout(timer); giveUp('A conexão com a sala falhou. Tenta de novo, de preferência no mesmo Wi-Fi.'); });
+  });
+  peer.on('error', (e) => {
+    clearTimeout(timer);
+    if (e && e.type === 'peer-unavailable') {
+      giveUp('Não achei essa sala. Confere o código e vê se quem criou ainda tá esperando na tela do código.');
+    } else {
+      giveUp('Não consegui falar com o serviço que junta os dois celulares. Confere a internet e tenta de novo.');
+    }
+  });
+}
+
+if (params.get('dev')) window.__cs = { start, wireNet };
 boot().catch(fail);

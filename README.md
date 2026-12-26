@@ -25,6 +25,8 @@ depois é só tocar em Jogar.
   `touch-extras.pk3` (só arquivos de toque/menu do cliente aberto, 144
   arquivos; sons/mapas do extras original ficaram fora de propósito)
 - `engine/fflate.js` — `fflate@0.8.2`, descompacta o ZIP no navegador
+- `peer.js` — PeerJS 1.5.5 (MIT), só a sinalização WebRTC do multiplayer
+  P2P; a partida roda direta entre os dois aparelhos, sem servidor de jogo
 - `*.b64` — binários da engine (WASM/PK3) e ícones em base64, porque o conector do GitHub só grava texto; a casca decodifica no navegador e entrega os bytes originais pra engine
 
 ## Reproduzir as dependências
@@ -47,5 +49,7 @@ ficam no ZIP do jogador, no aparelho dele.
 - Toque/multitouch/FPS/memória no Safari só o iPhone do Rodrigo prova.
 - Descompactar 254,7 MiB de ZIP na memória a cada abertura pode pesar;
   medir no aparelho.
-- Multiplayer online não entra aqui (precisa de servidor WebSocket fora do
-  GitHub Pages); o protótipo é offline com bots YaPB.
+- Multiplayer: P2P WebRTC entre dois aparelhos pelo mesmo link (criar sala
+  com código / entrar com código, bots completam o 5x5). A sinalização usa
+  o broker público gratuito do PeerJS; cada jogador precisa do ZIP guardado
+  no próprio aparelho.
