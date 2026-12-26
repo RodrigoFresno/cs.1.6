@@ -39,12 +39,66 @@ const params = new URLSearchParams(location.search);
 window.__logs = [];
 window.__state = 'boot';
 
+// --- Diagnóstico escondido (?diag=1): painel visível com etapas e tempos ---
+// Método do Asleep: última linha sempre visível pra foto do travamento.
+const DIAG = params.get('diag') === '1';
+const __t0 = performance.now();
+let __diagEl = null, __diagLines = [], __beat = 0;
+function diagRender() {
+  if (!__diagEl) return;
+  __diagEl.textContent = __diagLines.slice(-22).join('\n');
+}
+function diag(tag, text) {
+  const t = ((performance.now() - __t0) / 1000).toFixed(1).padStart(6, ' ');
+  const line = t + 's [' + tag + '] ' + text;
+  __diagLines.push(line);
+  if (__diagLines.length > 300) __diagLines.shift();
+  diagRender();
+  return line;
+}
+if (DIAG) {
+  __diagEl = document.createElement('pre');
+  __diagEl.id = 'diag';
+  __diagEl.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;margin:0;' +
+    'padding:6px 8px;background:rgba(0,0,0,.82);color:#7CFC90;font:11px/1.35 monospace;' +
+    'white-space:pre-wrap;word-break:break-all;pointer-events:none;max-height:46vh;overflow:hidden';
+  document.body.appendChild(__diagEl);
+  const mem = performance.memory
+    ? ' heap=' + Math.round(performance.memory.usedJSHeapSize/1048576) + '/' +
+      Math.round(performance.memory.jsHeapSizeLimit/1048576) + 'MB' : ' heap=n/d';
+  diag('diag', 'UA=' + navigator.userAgent);
+  diag('diag', 'tela=' + innerWidth + 'x' + innerHeight + ' dpr=' + devicePixelRatio +
+    ' cores=' + (navigator.hardwareConcurrency || '?') +
+    ' devMem=' + (navigator.deviceMemory || '?') + mem);
+  diag('diag', 'crossOriginIsolated=' + window.crossOriginIsolated +
+    ' SharedArrayBuffer=' + (typeof SharedArrayBuffer !== 'undefined') +
+    ' standalone=' + (window.navigator.standalone === true));
+  const gl2 = document.createElement('canvas').getContext('webgl2');
+  diag('diag', 'webgl2=' + !!gl2 + (gl2 ? ' ' + gl2.getParameter(gl2.VERSION) : ''));
+  const __cl = console.log.bind(console), __ce = console.error.bind(console);
+  console.log = (...a) => { diag('console', a.join(' ').slice(0,180)); __cl(...a); };
+  console.error = (...a) => { diag('console-ERRO', a.join(' ').slice(0,180)); __ce(...a); };
+  window.addEventListener('error', (e) =>
+    diag('ERRO-JS', (e.message || e.type) + ' @' + (e.filename || '') + ':' + (e.lineno || '')));
+  window.addEventListener('unhandledrejection', (e) =>
+    diag('ERRO-PROMISE', String(e.reason && e.reason.message || e.reason)));
+  setInterval(() => {
+    __beat++;
+    const m = performance.memory
+      ? ' heap=' + Math.round(performance.memory.usedJSHeapSize/1048576) + 'MB' : '';
+    diag('beat', '#' + __beat + ' estado=' + window.__state + m +
+      ' logs=' + window.__logs.length);
+  }, 5000);
+}
+
+
 function setProgress(pct, text) {
   bar.style.display = pct == null ? 'none' : 'block';
   if (pct != null) barFill.style.width = Math.round(pct) + '%';
   if (text) status.textContent = text;
 }
 function logLine(s) {
+  if (DIAG) diag('engine', String(s).slice(0, 180));
   window.__logs.push(String(s));
   if (window.__logs.length > 4000) window.__logs.shift();
   console.log(s);
@@ -120,6 +174,7 @@ function pickLabel(label, secondary) {
 }
 
 function fail(e) {
+  if (DIAG) diag('FALHA', String(e && e.stack || e).slice(0, 300));
   window.__state = 'error';
   console.error(e);
   gate.classList.remove('hidden');
@@ -228,10 +283,12 @@ async function start(zipBlob, opts) {
   const mode = opts.mode || 'solo'; // solo | host | guest
   const botCount = mode === 'solo' ? 9 : 8;
   window.__state = 'loading';
+  if (DIAG) diag('start', 'map=' + map + ' team=' + team + ' mode=' + mode + ' zip=' + Math.round(zipBlob.size/1048576) + 'MiB renderer=' + (params.get('renderer') || 'padrao'));
   actions.innerHTML = '';
   msg.textContent = 'Abrindo o Counter-Strike…';
   setProgress(10, 'Ligando a engine…');
   const canvas = $('#canvas');
+  if (DIAG) canvas.addEventListener('webglcontextlost', (e) => diag('WEBGL', 'contexto perdido'));
   // Resolução interna limitada: o iPhone travava na tela de loading com o
   // canvas em tamanho cheio + ZIP inteiro descompactado na memória de uma
   // vez. 960 de largura máxima, CSS estica pra tela toda.
@@ -241,7 +298,7 @@ async function start(zipBlob, opts) {
   const xash = new Xash3D({
     canvas,
     renderer: params.get('renderer') || undefined,
-    arguments: ['-windowed', '+hud_scale', '2.5', '-game', 'cstrike', '+_vgui_menus', '0',
+    arguments: [...(DIAG ? ['-dev'] : []), '-windowed', '+hud_scale', '2.5', '-game', 'cstrike', '+_vgui_menus', '0',
       '+touch_config_file', 'touch_profiles/rodrigo.cfg',
       '+maxplayers', '10', '+sv_lan', '1', '+deathmatch', '1',
       ...(mode === 'guest'
@@ -264,10 +321,13 @@ async function start(zipBlob, opts) {
       printErr: logLine,
     },
   });
+  if (DIAG) diag('canvas', canvas.width + 'x' + canvas.height);
   window.__xash = xash;
   window.__cmd = (c) => xash.Cmd_ExecuteString(c);
   if (opts.conn) wireNet(xash, opts.conn, mode);
+  if (DIAG) diag('engine', 'xash.init() comecando');
   await xash.init();
+  if (DIAG) diag('engine', 'xash.init() OK');
   const FS = xash.em.FS;
   const BASE = '/rodir/';
   FS.mkdirTree(BASE);
@@ -299,6 +359,7 @@ async function start(zipBlob, opts) {
           FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
           FS.writeFile(path, bytes);
           fileCount++;
+          if (DIAG && fileCount % 1000 === 0) diag('zip', fileCount + ' arquivos no FS');
           if (fileCount % 500 === 0) {
             setProgress(20 + Math.min(60, fileCount / 80),
               'Carregando arquivos… ' + fileCount + ' arquivos');
@@ -327,6 +388,7 @@ async function start(zipBlob, opts) {
     throw new Error('Esse ZIP não tem as pastas valve/ e cstrike/ na raiz.');
   }
   window.__fileCount = fileCount;
+  if (DIAG) diag('zip', 'FIM ' + fileCount + ' arquivos valve=' + sawValve + ' cstrike=' + sawCstrike);
   setProgress(88, 'Controles de toque…');
   const [valveExtras, touchExtras, touchCfg] = await Promise.all([
     fetch('engine/xash3d-fwgs/valve/extras.pk3').then((r) => r.arrayBuffer()),
@@ -343,7 +405,9 @@ async function start(zipBlob, opts) {
   setProgress(100, '');
   gate.classList.add('hidden');
   window.__state = 'running';
+  if (DIAG) diag('engine', 'xash.main() chamando (mapa no boot)');
   xash.main();
+  if (DIAG) diag('engine', 'xash.main() retornou');
   setTimeout(() => {
     xash.Cmd_ExecuteString('touch_enable 1');
     if (mode === 'guest') startGuest(xash, team);
@@ -357,7 +421,7 @@ async function start(zipBlob, opts) {
 function startBotsMatch(xash, team, botCount) {
   botCount = botCount == null ? 9 : botCount;
   window.__state = 'bots-loading';
-  const cmd = (c) => { try { xash.Cmd_ExecuteString(c); } catch (e) { /* engine ainda subindo */ } };
+  const cmd = (c) => { if (DIAG) diag('cmd', c); try { xash.Cmd_ExecuteString(c); } catch (e) { if (DIAG) diag('cmd-erro', c + ' :: ' + e); } };
   const unlock = () => {
     cmd('mp_startmoney 16000'); cmd('mp_buytime 60'); cmd('mp_freezetime 0');
     cmd('mp_autoteambalance 0'); cmd('mp_limitteams 0'); cmd('mp_timelimit 0');
@@ -381,7 +445,7 @@ function startBotsMatch(xash, team, botCount) {
 // carregando o mapa, tenta de novo. Para quando o log confirma a conexão.
 function startGuest(xash, team) {
   window.__state = 'guest-connecting';
-  const cmd = (c) => { try { xash.Cmd_ExecuteString(c); } catch (e) { /* engine ainda subindo */ } };
+  const cmd = (c) => { if (DIAG) diag('cmd', c); try { xash.Cmd_ExecuteString(c); } catch (e) { if (DIAG) diag('cmd-erro', c + ' :: ' + e); } };
   const target = HOST_IP.join('.') + ':' + SERVER_PORT;
   const accepted = () => window.__logs.some((l) => /connection accepted|connected to/i.test(l));
   [8000, 20000, 35000, 55000].forEach((t) => setTimeout(() => {
@@ -411,6 +475,7 @@ async function autotest(xash) {
 }
 
 async function boot() {
+  if (DIAG) diag('boot', 'comecando');
   if ('serviceWorker' in navigator && !params.get('dev')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
