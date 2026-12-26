@@ -112,7 +112,7 @@ function pickLabel(label, secondary) {
       setProgress(5, 'Guardando o ZIP neste aparelho…');
       await idbPut(f);
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-      await start(f);
+      await start(f, 'bots');
     } catch (e) { fail(e); }
   });
   l.appendChild(input);
@@ -145,7 +145,7 @@ const FILES_MAP = {
   'dlls/yapb_emscripten_wasm32.so': 'engine/cs16-client/yapb_emscripten_wasm32.wasm',
 };
 
-async function start(zipBlob) {
+async function start(zipBlob, mode) {
   window.__state = 'loading';
   actions.innerHTML = '';
   msg.textContent = 'Abrindo o Counter-Strike…';
@@ -164,7 +164,7 @@ async function start(zipBlob) {
     canvas,
     arguments: ['-windowed', '+hud_scale', '2.5', '-game', 'cstrike', '+_vgui_menus', '0',
       '+touch_config_file', 'touch_profiles/rodrigo.cfg',
-      ...(params.get('map') ? ['+map', params.get('map')] : [])],
+      ...(mode === 'bots' || params.get('bots') ? ['+maxplayers', '10', '+map', 'de_dust2'] : params.get('map') ? ['+map', params.get('map')] : [])],
     libraries: LIB,
     filesMap: { ...FILES_MAP },
     dynamicLibraries: [
@@ -215,8 +215,27 @@ async function start(zipBlob) {
   xash.main();
   setTimeout(() => {
     xash.Cmd_ExecuteString('touch_enable 1');
+    if (mode === 'bots' || params.get('bots')) startBotsMatch(xash);
     if (params.get('autotest')) autotest(xash);
   }, 1500);
+}
+
+// O diálogo "Create Server" do menu não abre neste build WASM (provado
+// localmente com mouse e toque): a casca cria a partida direto.
+function startBotsMatch(xash) {
+  window.__state = 'bots-loading';
+  const cmd = (c) => { try { xash.Cmd_ExecuteString(c); } catch (e) { /* engine ainda subindo */ } };
+  cmd('mp_autoteambalance 0');
+  cmd('mp_limitteams 0');
+  cmd('yb_quota 9');
+  cmd('bot_quota 9');
+  // mapa entra pelo argumento +map de_dust2 no boot
+  // Bots entram aos poucos depois que o mapa carrega; repetir é inofensivo
+  // se o mapa demorar (comando sem servidor é ignorado).
+  for (let i = 0; i < 9; i++) {
+    setTimeout(() => { cmd('yb add'); cmd('bot_add'); }, 20000 + i * 4000);
+  }
+  setTimeout(() => { window.__state = 'bots-running'; }, 60000);
 }
 
 async function autotest(xash) {
@@ -256,7 +275,9 @@ async function boot() {
   actions.innerHTML = '';
   if (stored) {
     msg.textContent = 'Seu jogo já está guardado neste aparelho. Deita o celular e toca pra jogar.';
-    actions.appendChild(button('Jogar', () => start(stored).catch(fail)));
+    actions.appendChild(button('Jogar com bots — de_dust2', () => start(stored, 'bots').catch(fail)));
+    actions.appendChild(document.createElement('br'));
+    actions.appendChild(button('Abrir o menu do jogo', () => start(stored, 'menu').catch(fail), true));
     actions.appendChild(document.createElement('br'));
     actions.appendChild(pickLabel('Trocar o ZIP do jogo', true));
     window.__state = 'ready-stored';

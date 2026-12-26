@@ -1,6 +1,6 @@
 // Cache só da casca + engine. O ZIP do jogo nunca passa por aqui:
 // ele fica no IndexedDB, selecionado pelo jogador neste aparelho.
-const CACHE = 'cs16-iphone-v2';
+const CACHE = 'cs16-iphone-v3';
 const CORE = [
   './', 'index.html', 'main.js', 'touch.cfg', 'manifest.webmanifest',
   'icon-512.png.b64', 'icon-180.png.b64', 'engine/fflate.js',
