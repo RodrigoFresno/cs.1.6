@@ -308,14 +308,17 @@ async function start(zipBlob, opts) {
       '+mp_autoteambalance', '0', '+mp_limitteams', '0', '+mp_timelimit', '0',
       '+mp_maxrounds', '0', '+mp_friendlyfire', '0', '+mp_roundtime', '9'],
     libraries: LIB,
-    filesMap: { ...FILES_MAP },
+    filesMap: { ...FILES_MAP, '/rodir/filesystem_stdio.wasm': LIB.filesystem, 'filesystem_stdio.wasm': LIB.filesystem },
     dynamicLibraries: [
-      'libref_webgl2.wasm',
-      // A engine pede a gamedll pelo nome .so (log: "can't initialize
-      // dlls/cs_emscripten_wasm32.so") e o dlopen sincrono so reaproveita
-      // biblioteca pre-carregada pelo nome exato: registrar os .so.
-      'dlls/cs_emscripten_wasm32.so', 'dlls/mp_emscripten_wasm32.so',
-      'dlls/yapb_emscripten_wasm32.so',
+      // A engine pede o filesystem pelo caminho absoluto
+      // /rodir/filesystem_stdio.wasm (dlopen síncrono). Pré-carregar
+      // exatamente esse nome faz o Emscripten reusar a instância;
+      // sem isso o load falhava ("file not found, synchronous loading
+      // not available"), o slot pfnLoadFileForMe da tabela de
+      // enginefuncs ficava nulo e o spawn do servidor morria em
+      // call_indirect/null function ao ler o banco de bots
+      // (BotProfile/BotChatter) — cliente/bots nunca subiam.
+      '/rodir/filesystem_stdio.wasm',
     ],
     module: {
       print: logLine,
@@ -427,18 +430,18 @@ function startBotsMatch(xash, team, botCount) {
     cmd('mp_startmoney 16000'); cmd('mp_buytime 60'); cmd('mp_freezetime 0');
     cmd('mp_autoteambalance 0'); cmd('mp_limitteams 0'); cmd('mp_timelimit 0');
     cmd('mp_maxrounds 0'); cmd('mp_friendlyfire 0'); cmd('mp_roundtime 9');
-    cmd('yb_quota ' + botCount); cmd('bot_quota ' + botCount);
   };
   unlock();
   // Entra no time escolhido sozinho (1 = bandido/terrorista, 2 = polícia/CT),
   // personagem aleatório (joinclass 5). Repetir nos primeiros segundos cobre
   // o tempo de carregar o mapa; depois para pra não trocar de time no meio.
   const join = () => { cmd('jointeam ' + team); cmd('joinclass 5'); };
-  [10000, 16000, 24000, 34000, 46000].forEach((t) => setTimeout(join, t));
-  // Bots completam o 5x5, entrando aos poucos (9 sozinho, 8 com a Maria).
-  for (let i = 0; i < botCount; i++) {
-    setTimeout(() => { unlock(); cmd('yb add'); cmd('bot_add'); }, 25000 + i * 5000);
-  }
+  [4000, 8000, 12000, 18000].forEach((t) => setTimeout(join, t));
+  // Bots do próprio ReGameDLL (bot_add/bot_quota; YaPB não carrega
+  // neste build). Quota uma vez só, depois do jogador entrar no time:
+  // repetir quota/bot_add fazia a quota oscilar e kickar bots, e bots
+  // antes do jogador lotavam o time dele.
+  setTimeout(() => { unlock(); cmd('bot_join_after_player 1'); cmd('bot_quota ' + botCount); }, 20000);
   setTimeout(() => { window.__state = 'bots-running'; }, 90000);
 }
 
@@ -464,11 +467,11 @@ async function autotest(xash) {
   xash.Cmd_ExecuteString('map de_dust2');
   await wait(12000);
   window.__state = 'autotest-bots';
-  xash.Cmd_ExecuteString('yb add');
+  xash.Cmd_ExecuteString('bot_add');
   await wait(1500);
-  xash.Cmd_ExecuteString('yb add');
+  xash.Cmd_ExecuteString('bot_add');
   await wait(1500);
-  xash.Cmd_ExecuteString('yb add');
+  xash.Cmd_ExecuteString('bot_add');
   await wait(6000);
   xash.Cmd_ExecuteString('status');
   await wait(2000);
