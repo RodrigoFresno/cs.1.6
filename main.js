@@ -75,8 +75,7 @@ if (DIAG) {
     ' standalone=' + (window.navigator.standalone === true));
   const gl2 = document.createElement('canvas').getContext('webgl2');
   diag('diag', 'webgl2=' + !!gl2 + (gl2 ? ' ' + gl2.getParameter(gl2.VERSION) : ''));
-  const __cl = console.log.bind(console), __ce = console.error.bind(console);
-  console.log = (...a) => { diag('console', a.join(' ').slice(0,180)); __cl(...a); };
+  const __ce = console.error.bind(console);
   console.error = (...a) => { diag('console-ERRO', a.join(' ').slice(0,180)); __ce(...a); };
   window.addEventListener('error', (e) =>
     diag('ERRO-JS', (e.message || e.type) + ' @' + (e.filename || '') + ':' + (e.lineno || '')));
@@ -311,10 +310,12 @@ async function start(zipBlob, opts) {
     libraries: LIB,
     filesMap: { ...FILES_MAP },
     dynamicLibraries: [
-      'filesystem_stdio.wasm', 'libref_webgl2.wasm',
-      'cl_dlls/client_emscripten_wasm32.wasm', 'cl_dlls/menu_emscripten_wasm32.wasm',
-      'dlls/cs_emscripten_wasm32.wasm', 'dlls/mp_emscripten_wasm32.wasm',
-      'dlls/yapb_emscripten_wasm32.wasm',
+      'libref_webgl2.wasm',
+      // A engine pede a gamedll pelo nome .so (log: "can't initialize
+      // dlls/cs_emscripten_wasm32.so") e o dlopen sincrono so reaproveita
+      // biblioteca pre-carregada pelo nome exato: registrar os .so.
+      'dlls/cs_emscripten_wasm32.so', 'dlls/mp_emscripten_wasm32.so',
+      'dlls/yapb_emscripten_wasm32.so',
     ],
     module: {
       print: logLine,
