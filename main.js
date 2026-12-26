@@ -280,9 +280,11 @@ async function start(zipBlob, opts) {
   const map = opts.map || params.get('map') || 'de_dust2';
   const team = opts.team || (params.get('team') ? Number(params.get('team')) : 1);
   const mode = opts.mode || 'solo'; // solo | host | guest
-  const botCount = mode === 'solo' ? 9 : 8;
+  // Sala com a Maria: quem cria escolhe bots ligados (8, completando o 5x5)
+  // ou desligados (0, só os dois). Solo segue sempre com 9.
+  const botCount = opts.bots != null ? opts.bots : (mode === 'solo' ? 9 : 8);
   window.__state = 'loading';
-  if (DIAG) diag('start', 'map=' + map + ' team=' + team + ' mode=' + mode + ' zip=' + Math.round(zipBlob.size/1048576) + 'MiB renderer=' + (params.get('renderer') || 'padrao'));
+  if (DIAG) diag('start', 'map=' + map + ' team=' + team + ' mode=' + mode + ' bots=' + botCount + ' zip=' + Math.round(zipBlob.size/1048576) + 'MiB renderer=' + (params.get('renderer') || 'padrao'));
   actions.innerHTML = '';
   msg.textContent = 'Abrindo o Counter-Strike…';
   setProgress(10, 'Ligando a engine…');
@@ -306,7 +308,9 @@ async function start(zipBlob, opts) {
       // Tudo liberado: grana máxima, compra o round todo, sem travas.
       '+mp_startmoney', '16000', '+mp_buytime', '60', '+mp_freezetime', '0',
       '+mp_autoteambalance', '0', '+mp_limitteams', '0', '+mp_timelimit', '0',
-      '+mp_maxrounds', '0', '+mp_friendlyfire', '0', '+mp_roundtime', '9'],
+      '+mp_maxrounds', '0', '+mp_friendlyfire', '0', '+mp_roundtime', '9',
+      // Dificuldade dos bots do ReGameDLL: 0 fácil, 1 normal, 2 difícil.
+      '+bot_difficulty', String(opts.difficulty != null ? opts.difficulty : botDifficulty())],
     libraries: LIB,
     filesMap: { ...FILES_MAP, '/rodir/filesystem_stdio.wasm': LIB.filesystem, 'filesystem_stdio.wasm': LIB.filesystem },
     dynamicLibraries: [
@@ -415,15 +419,16 @@ async function start(zipBlob, opts) {
   setTimeout(() => {
     xash.Cmd_ExecuteString('touch_enable 1');
     if (mode === 'guest') startGuest(xash, team);
-    else startBotsMatch(xash, team, botCount);
+    else startBotsMatch(xash, team, botCount, opts.difficulty);
     if (params.get('autotest')) autotest(xash);
   }, 1500);
 }
 
 // O diálogo "Create Server" do menu não abre neste build WASM (provado
 // localmente com mouse e toque): a casca cria a partida direto.
-function startBotsMatch(xash, team, botCount) {
+function startBotsMatch(xash, team, botCount, difficulty) {
   botCount = botCount == null ? 9 : botCount;
+  difficulty = difficulty == null ? botDifficulty() : difficulty;
   window.__state = 'bots-loading';
   const cmd = (c) => { if (DIAG) diag('cmd', c); try { xash.Cmd_ExecuteString(c); } catch (e) { if (DIAG) diag('cmd-erro', c + ' :: ' + e); } };
   const unlock = () => {
@@ -441,7 +446,10 @@ function startBotsMatch(xash, team, botCount) {
   // neste build). Quota uma vez só, depois do jogador entrar no time:
   // repetir quota/bot_add fazia a quota oscilar e kickar bots, e bots
   // antes do jogador lotavam o time dele.
-  setTimeout(() => { unlock(); cmd('bot_join_after_player 1'); cmd('bot_quota ' + botCount); }, 20000);
+  // Dificuldade antes da quota: os perfis entram já no nível escolhido.
+  // botCount 0 (sala só Rodrigo+Maria) = quota 0, nenhum bot entra.
+  setTimeout(() => { unlock(); cmd('bot_difficulty ' + difficulty);
+    cmd('bot_join_after_player 1'); cmd('bot_quota ' + botCount); }, 20000);
   setTimeout(() => { window.__state = 'bots-running'; }, 90000);
 }
 
@@ -629,7 +637,7 @@ function showTeams(zipBlob, map, label, mode) {
   row.className = 'teams';
   const pick = (team) => {
     if (mode === 'host') createRoom(zipBlob, map, label, team);
-    else start(zipBlob, { map, team }).catch(fail);
+    else start(zipBlob, { map, team, difficulty: botDifficulty() }).catch(fail);
   };
   const t = button('BANDIDO', () => pick(1));
   t.className = 'team';
@@ -637,12 +645,52 @@ function showTeams(zipBlob, map, label, mode) {
   ct.className = 'team ct';
   row.appendChild(t); row.appendChild(ct);
   actions.appendChild(row);
+  // Dificuldade dos bots (solo e sala; some se a sala é só os dois).
+  if (mode !== 'host' || mariaBotsOn()) {
+    actions.appendChild(toggleItem('Dificuldade dos bots',
+      () => DIFF_LABELS[botDifficulty()],
+      () => setBotDifficulty((botDifficulty() + 1) % 3)));
+  }
   const back = button('Voltar', () => showMaps(zipBlob,
     (m, l) => showTeams(zipBlob, m, l, mode),
     mode === 'host' ? () => showMaria(zipBlob) : () => showHome(zipBlob)));
   back.className = 'back';
   actions.appendChild(back);
   window.__state = 'ready-team';
+}
+
+// Preferências lembradas no aparelho: bots na sala com a Maria (ligado por
+// padrão; desligado = só os dois, 1x1) e dificuldade dos bots (fácil por
+// padrão — no normal o Rodrigo morreu 3x sem nem andar).
+const BOTS_KEY = 'cs16-maria-bots', DIFF_KEY = 'cs16-bot-difficulty';
+const DIFF_LABELS = ['FÁCIL', 'NORMAL', 'DIFÍCIL'];
+function mariaBotsOn() {
+  try { return localStorage.getItem(BOTS_KEY) !== '0'; } catch (e) { return true; }
+}
+function setMariaBots(on) {
+  try { localStorage.setItem(BOTS_KEY, on ? '1' : '0'); } catch (e) {}
+  window.__mariaBots = on;
+}
+function botDifficulty() {
+  try {
+    const v = Number(localStorage.getItem(DIFF_KEY));
+    return v === 1 || v === 2 ? v : 0;
+  } catch (e) { return 0; }
+}
+function setBotDifficulty(v) {
+  try { localStorage.setItem(DIFF_KEY, String(v)); } catch (e) {}
+  window.__botDifficulty = v;
+}
+window.__mariaBots = mariaBotsOn();
+window.__botDifficulty = botDifficulty();
+// Item de menu estilo original que alterna o valor ao tocar.
+function toggleItem(label, valueText, onToggle) {
+  const b = document.createElement('button');
+  b.className = 'toggle';
+  const render = () => { b.innerHTML = label + ': <span>' + valueText() + '</span>'; };
+  b.addEventListener('click', () => { onToggle(); render(); });
+  render();
+  return b;
 }
 
 // --- Sala com a Maria (PeerJS cloud só pra sinalização; o jogo é direto) ---
@@ -664,12 +712,21 @@ function peerUnavailable(zipBlob) {
 }
 function showMaria(zipBlob) {
   actions.innerHTML = '';
-  msg.textContent = 'Um cria a sala e passa o código, o outro entra com o código. ' +
-    'Os bots completam o 5x5. Os dois precisam do ZIP guardado no aparelho.';
+  const refreshMsg = () => {
+    msg.textContent = 'Um cria a sala e passa o código, o outro entra com o código. ' +
+      (mariaBotsOn()
+        ? 'Os bots completam o 5x5.'
+        : 'Sem bots: só vocês dois, 1x1.') +
+      ' Os dois precisam do ZIP guardado no aparelho.';
+  };
+  refreshMsg();
   const create = button('Criar sala', () => showMaps(zipBlob,
     (map, label) => showTeams(zipBlob, map, label, 'host'), () => showMaria(zipBlob)));
   create.className = 'big2';
   actions.appendChild(create);
+  actions.appendChild(toggleItem('Bots na sala',
+    () => mariaBotsOn() ? 'LIGADO' : 'DESLIGADO',
+    () => { setMariaBots(!mariaBotsOn()); refreshMsg(); }));
   const join = button('Entrar com código', () => showJoin(zipBlob));
   join.className = 'big2';
   actions.appendChild(join);
@@ -682,9 +739,12 @@ function createRoom(zipBlob, map, label, team, attempt) {
   attempt = attempt || 0;
   if (typeof Peer === 'undefined') { peerUnavailable(zipBlob); return; }
   const code = roomCode();
+  const botsOn = mariaBotsOn();
   actions.innerHTML = '';
   msg.textContent = 'Passa esse código pra Maria e espera ela entrar. ' +
-    'Vocês vão jogar ' + label + ' com bots completando o time.';
+    (botsOn
+      ? 'Vocês vão jogar ' + label + ' com bots ' + DIFF_LABELS[botDifficulty()].toLowerCase() + 's completando o time.'
+      : 'Vocês vão jogar ' + label + ' só os dois, sem bots.');
   const codeEl = document.createElement('div');
   codeEl.className = 'roomcode';
   codeEl.textContent = code;
@@ -702,7 +762,8 @@ function createRoom(zipBlob, map, label, team, attempt) {
     setProgress(null, 'A Maria entrou! Abrindo a partida…');
     conn.on('open', () => {
       window.__state = 'room-host-start';
-      start(zipBlob, { map, team, mode: 'host', conn }).catch(fail);
+      start(zipBlob, { map, team, mode: 'host', conn,
+        bots: botsOn ? 8 : 0, difficulty: botDifficulty() }).catch(fail);
     });
     conn.on('error', () => peerUnavailable(zipBlob));
   });
