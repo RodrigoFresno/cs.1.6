@@ -9,9 +9,20 @@ window.fetch = async (input, init) => {
   const url = typeof input === 'string' ? input : input.url;
   const path = new URL(url, location.href).pathname;
   if (__BIN.test(path)) {
-    const r = await __origFetch(url + '.b64', init);
-    if (!r.ok) return r;
-    const b64 = (await r.text()).trim();
+    let b64;
+    if (path.endsWith('/xash.wasm')) {
+      // Grande demais pro upload do repo: vai fatiado em .b64.0/.1/.2.
+      const parts = await Promise.all([0, 1, 2].map(async (i) => {
+        const pr = await __origFetch(url + '.b64.' + i, init);
+        if (!pr.ok) throw new Error('xash.wasm.b64.' + i + ': HTTP ' + pr.status);
+        return (await pr.text()).trim();
+      }));
+      b64 = parts.join('');
+    } else {
+      const r = await __origFetch(url + '.b64', init);
+      if (!r.ok) return r;
+      b64 = (await r.text()).trim();
+    }
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
